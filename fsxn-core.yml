@@ -1,0 +1,797 @@
+# fsxn-core.yml  (Region: us-east-1)
+AWSTemplateFormatVersion: '2010-09-09'
+Description: FSxN (workgroup SMB) + SVM + Lambda VPC plumbing + EventBridge (us-east-1)
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: vpc-0d441a3aba615fa47
+  SubnetIdFsx:
+    Type: AWS::EC2::Subnet::Id
+    Description: Private subnet for FSxN (Single-AZ_2)
+    Default: subnet-07dc0988d8d5b6d09
+  SubnetIdsLambda:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnet(s) for Lambda to reach SVM management endpoint
+    Default: subnet-02c9e713be951293e
+  AppStreamFleetSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security Group used by your AppStream fleet ENIs
+    Default: sg-016da60955a0ec1df
+  FsxAdminPassword:
+    NoEcho: true
+    Type: String
+    MinLength: 12
+    Description: Strong password for fsxadmin (file system)
+  SvmAdminPassword:
+    NoEcho: true
+    Type: String
+    MinLength: 12
+    Description: Strong password for vsadmin (SVM)
+  InitialScratchSvcPassword:
+    NoEcho: true
+    Type: String
+    MinLength: 20
+    Description: Initial password for local SMB user ".\scratchsvc" (rotate later)
+  VolumeSizeInGB:
+    Type: Number
+    Default: 100
+    MinValue: 20
+    MaxValue: 2048
+    Description: Size of each scratch volume in GB (default 100GB)
+  MaxVolumesPerUser:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 20
+    Description: Maximum number of concurrent volumes per user
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [development, staging, production]
+    Description: Environment name for tagging
+  KmsKeyId:
+    Type: String
+    Default: ""
+    Description: Optional KMS Key ID for encryption (leave empty to use AWS managed keys)
+
+Conditions:
+  UseCustomKms: !Not [!Equals [!Ref KmsKeyId, ""]]
+
+Resources:
+  # ==================== Security Groups ====================
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda to SVM management (443) and AWS services
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        # Restrict to HTTPS for SVM management
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.0.0.0/8
+          Description: HTTPS to SVM management
+        # AWS services endpoints (Secrets Manager, FSx)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS service endpoints
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-lambda-sg"
+        - Key: Environment
+          Value: !Ref Environment
+
+  SvmSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow SMB from AppStream fleet; mgmt from Lambda
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 445
+          ToPort: 445
+          SourceSecurityGroupId: !Ref AppStreamFleetSecurityGroupId
+          Description: SMB from AppStream fleet
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+          Description: HTTPS management from Lambda
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-svm-sg"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== FSx ONTAP Resources ====================
+  FsxOntap:
+    Type: AWS::FSx::FileSystem
+    Properties:
+      FileSystemType: ONTAP
+      SecurityGroupIds: [ !Ref SvmSecurityGroup ]
+      SubnetIds: [ !Ref SubnetIdFsx ]
+      StorageCapacity: 1024                  # GiB (minimum; scale later)
+      KmsKeyId: !If [UseCustomKms, !Ref KmsKeyId, !Ref "AWS::NoValue"]
+      OntapConfiguration:
+        DeploymentType: SINGLE_AZ_2
+        ThroughputCapacity: 256              # MB/s (tune after testing)
+        FsxAdminPassword: !Ref FsxAdminPassword
+        PreferredSubnetId: !Ref SubnetIdFsx
+        DailyAutomaticBackupStartTime: "03:00"
+        AutomaticBackupRetentionDays: 7
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-fsxn"
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+
+  Svm:
+    Type: AWS::FSx::StorageVirtualMachine
+    Properties:
+      FileSystemId: !Ref FsxOntap
+      Name: as2svm
+      RootVolumeSecurityStyle: NTFS
+      SvmAdminPassword: !Ref SvmAdminPassword
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-svm"
+        - Key: Environment
+          Value: !Ref Environment
+    DependsOn: FsxOntap
+
+  # ==================== Secrets Manager ====================
+  SecretFsxAdmin:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/fsxadmin"
+      Description: FSx ONTAP administrator credentials
+      KmsKeyId: !If [UseCustomKms, !Ref KmsKeyId, !Ref "AWS::NoValue"]
+      SecretString: !Sub |
+        {"username":"fsxadmin","password":"${FsxAdminPassword}"}
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  SecretSvmAdmin:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/svmadmin"
+      Description: SVM administrator credentials
+      KmsKeyId: !If [UseCustomKms, !Ref KmsKeyId, !Ref "AWS::NoValue"]
+      SecretString: !Sub |
+        {"username":"vsadmin","password":"${SvmAdminPassword}"}
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  SecretScratchIssuer:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/scratch-issuer"
+      Description: Credentials for local SMB user scratchsvc
+      KmsKeyId: !If [UseCustomKms, !Ref KmsKeyId, !Ref "AWS::NoValue"]
+      SecretString: !Sub |
+        {"username":"scratchsvc","password":"${InitialScratchSvcPassword}"}
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== CloudWatch Log Groups ====================
+  OntapConfigLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-ontap-config"
+      RetentionInDays: 30
+      KmsKeyId: !If [UseCustomKms, !Ref KmsKeyId, !Ref "AWS::NoValue"]
+
+  ProvisionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-provision"
+      RetentionInDays: 30
+      KmsKeyId: !If [UseCustomKms, !Ref KmsKeyId, !Ref "AWS::NoValue"]
+
+  DeprovisionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-deprovision"
+      RetentionInDays: 30
+      KmsKeyId: !If [UseCustomKms, !Ref KmsKeyId, !Ref "AWS::NoValue"]
+
+  # ==================== IAM Role ====================
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [ lambda.amazonaws.com ] }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: FSxNProvisionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - fsx:CreateVolume
+                  - fsx:DeleteVolume
+                  - fsx:DescribeVolumes
+                  - fsx:DescribeStorageVirtualMachines
+                  - fsx:DescribeFileSystems
+                  - fsx:TagResource
+                Resource:
+                  - !Sub "arn:aws:fsx:${AWS::Region}:${AWS::AccountId}:file-system/${FsxOntap}"
+                  - !Sub "arn:aws:fsx:${AWS::Region}:${AWS::AccountId}:storage-virtual-machine/${Svm}"
+                  - !Sub "arn:aws:fsx:${AWS::Region}:${AWS::AccountId}:volume/${FsxOntap}/*"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref SecretFsxAdmin
+                  - !Ref SecretSvmAdmin
+                  - !Ref SecretScratchIssuer
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-*"
+              - !If
+                - UseCustomKms
+                - Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                    - kms:DescribeKey
+                  Resource: !Sub "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/${KmsKeyId}"
+                - !Ref "AWS::NoValue"
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== Lambda Functions ====================
+  OntapConfigFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ontap-config"
+      Description: Configure SMB server and create local user on SVM
+      Runtime: python3.12
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 120
+      VpcConfig:
+        SecurityGroupIds: [ !Ref LambdaSecurityGroup ]
+        SubnetIds: !Ref SubnetIdsLambda
+      Handler: index.handler
+      Environment:
+        Variables:
+          SVM_ID: !Ref Svm
+          SVM_SECRET: !Ref SecretSvmAdmin
+          ISSUER_SECRET: !Ref SecretScratchIssuer
+      Code:
+        ZipFile: |
+          import json, os, boto3, urllib3, logging
+          from botocore.exceptions import ClientError
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          # Note: In production, use certifi for proper SSL verification
+          http = urllib3.PoolManager()
+          
+          def _auth():
+              try:
+                  sm = boto3.client('secretsmanager')
+                  creds = json.loads(sm.get_secret_value(SecretId=os.environ['SVM_SECRET'])['SecretString'])
+                  return urllib3.make_headers(basic_auth=f"{creds['username']}:{creds['password']}")
+              except ClientError as e:
+                  logger.error(f"Failed to retrieve SVM credentials: {e}")
+                  raise
+          
+          def _svm_endpoints():
+              try:
+                  fsx = boto3.client('fsx')
+                  svm = fsx.describe_storage_virtual_machines(
+                      StorageVirtualMachineIds=[os.environ['SVM_ID']]
+                  )['StorageVirtualMachines'][0]
+                  return (svm['Endpoints']['Management']['DnsName'], svm['Endpoints']['Smb']['DnsName'])
+              except ClientError as e:
+                  logger.error(f"Failed to describe SVM: {e}")
+                  raise
+          
+          def handler(event, context):
+              logger.info(f"Configuring ONTAP SVM: {os.environ['SVM_ID']}")
+              
+              try:
+                  mgmt_dns, _ = _svm_endpoints()
+                  auth = _auth()
+                  
+                  # 1) Ensure CIFS service enabled in WORKGROUP
+                  logger.info("Checking CIFS service status")
+                  r = http.request('GET', f"https://{mgmt_dns}/api/protocols/cifs/services", 
+                                   headers=auth, timeout=30.0)
+                  
+                  if r.status == 200 and json.loads(r.data.decode('utf-8')).get('num_records', 0) == 0:
+                      logger.info("Creating CIFS service in WORKGROUP mode")
+                      body = json.dumps({"enabled": True, "workgroup": "WORKGROUP"})
+                      r = http.request('POST', f"https://{mgmt_dns}/api/protocols/cifs/services",
+                                       headers={**auth, "Content-Type": "application/json"},
+                                       body=body, timeout=30.0)
+                      if r.status not in [200, 201, 202]:
+                          logger.error(f"Failed to create CIFS service: {r.status} - {r.data}")
+                          raise Exception(f"CIFS service creation failed: {r.status}")
+                  
+                  # 2) Ensure local user exists - FIXED: Use correct secret
+                  logger.info("Checking for local user scratchsvc")
+                  r = http.request('GET', f"https://{mgmt_dns}/api/protocols/cifs/local-users?name=scratchsvc",
+                                   headers=auth, timeout=30.0)
+                  
+                  if json.loads(r.data.decode('utf-8')).get('num_records', 0) == 0:
+                      logger.info("Creating local user scratchsvc")
+                      sm = boto3.client('secretsmanager')
+                      # FIXED: Use ISSUER_SECRET instead of SVM_SECRET
+                      issuer = json.loads(sm.get_secret_value(
+                          SecretId=os.environ['ISSUER_SECRET']
+                      )['SecretString'])
+                      
+                      body = json.dumps({
+                          "name": "scratchsvc",
+                          "password": issuer['password']  # FIXED: Use actual password from secret
+                      })
+                      r = http.request('POST', f"https://{mgmt_dns}/api/protocols/cifs/local-users",
+                                       headers={**auth, "Content-Type": "application/json"},
+                                       body=body, timeout=30.0)
+                      if r.status not in [200, 201]:
+                          logger.error(f"Failed to create local user: {r.status} - {r.data}")
+                          raise Exception(f"Local user creation failed: {r.status}")
+                  
+                  logger.info("ONTAP configuration completed successfully")
+                  return {"statusCode": 200, "body": "Configuration successful"}
+                  
+              except Exception as e:
+                  logger.error(f"Configuration failed: {str(e)}")
+                  raise
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+    DependsOn:
+      - OntapConfigLogGroup
+      - LambdaRole
+
+  OntapConfig:
+    Type: Custom::OntapConfig
+    Properties:
+      ServiceToken: !GetAtt OntapConfigFn.Arn
+    DependsOn: Svm
+
+  ProvisionFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-provision"
+      Description: Provision FSxN volume and SMB share for AppStream session
+      Runtime: python3.12
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 180
+      VpcConfig:
+        SecurityGroupIds: [ !Ref LambdaSecurityGroup ]
+        SubnetIds: !Ref SubnetIdsLambda
+      Handler: index.handler
+      Environment:
+        Variables:
+          SVM_ID: !Ref Svm
+          SVM_SECRET: !Ref SecretSvmAdmin
+          ISSUER_SECRET: !Ref SecretScratchIssuer
+          VOLUME_SIZE_MB: !Ref VolumeSizeInGB
+          MAX_VOLUMES_PER_USER: !Ref MaxVolumesPerUser
+          STACK_NAME: !Ref "AWS::StackName"
+      Code:
+        ZipFile: |
+          import json, os, uuid, boto3, urllib3, logging
+          from botocore.exceptions import ClientError
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          fsx = boto3.client('fsx')
+          sm = boto3.client('secretsmanager')
+          http = urllib3.PoolManager()
+          
+          def _svm():
+              return fsx.describe_storage_virtual_machines(
+                  StorageVirtualMachineIds=[os.environ['SVM_ID']]
+              )['StorageVirtualMachines'][0]
+          
+          def _auth():
+              sec = json.loads(sm.get_secret_value(SecretId=os.environ['SVM_SECRET'])['SecretString'])
+              return urllib3.make_headers(basic_auth=f"{sec['username']}:{sec['password']}")
+          
+          def _check_user_quota(session_user):
+              """Check if user has exceeded volume quota"""
+              try:
+                  volumes = fsx.describe_volumes()['Volumes']
+                  user_volumes = [v for v in volumes 
+                                  if v.get('Tags', []) and 
+                                  any(t['Key'] == 'SessionUser' and t['Value'] == session_user for t in v.get('Tags', []))]
+                  
+                  max_volumes = int(os.environ.get('MAX_VOLUMES_PER_USER', 5))
+                  if len(user_volumes) >= max_volumes:
+                      logger.warning(f"User {session_user} has {len(user_volumes)} volumes (max: {max_volumes})")
+                      return False
+                  return True
+              except Exception as e:
+                  logger.error(f"Error checking quota: {e}")
+                  return True  # Allow on error
+          
+          def handler(event, context):
+              session_user = event.get('UserName', 'user')
+              idempotency_token = event.get('IdempotencyToken', str(uuid.uuid4()))
+              
+              logger.info(f"Provisioning volume for user: {session_user}, token: {idempotency_token}")
+              
+              try:
+                  # Check quota
+                  if not _check_user_quota(session_user):
+                      return {
+                          "statusCode": 429,
+                          "body": json.dumps({"error": "Maximum volume quota exceeded"})
+                      }
+                  
+                  # Generate unique junction path
+                  jpath = f"/as2-{idempotency_token[:8]}"
+                  volume_size_mb = int(os.environ.get('VOLUME_SIZE_MB', 100)) * 1024
+                  
+                  # Create volume with idempotency
+                  logger.info(f"Creating volume with junction path: {jpath}")
+                  vol = fsx.create_volume(
+                      ClientRequestToken=idempotency_token,
+                      VolumeType="ONTAP",
+                      OntapConfiguration={
+                          "StorageVirtualMachineId": os.environ['SVM_ID'],
+                          "JunctionPath": jpath,
+                          "SecurityStyle": "NTFS",
+                          "SizeInMegabytes": volume_size_mb,
+                          "StorageEfficiencyEnabled": True
+                      },
+                      Tags=[
+                          {"Key": "Name", "Value": f"appstream-{session_user}"},
+                          {"Key": "SessionUser", "Value": session_user},
+                          {"Key": "JunctionPath", "Value": jpath},
+                          {"Key": "ManagedBy", "Value": "AppStream-FSxN"},
+                          {"Key": "Stack", "Value": os.environ.get('STACK_NAME', 'unknown')}
+                      ]
+                  )['Volume']
+                  
+                  logger.info(f"Volume created: {vol['VolumeId']}")
+                  
+                  # Get SVM endpoints
+                  svm = _svm()
+                  smb_dns = svm['Endpoints']['Smb']['DnsName']
+                  mgmt_dns = svm['Endpoints']['Management']['DnsName']
+                  
+                  # Create SMB share
+                  share_name = jpath.strip('/').replace('/', '_')
+                  auth = _auth()
+                  
+                  logger.info(f"Creating SMB share: {share_name}")
+                  body = json.dumps({
+                      "name": share_name,
+                      "path": jpath,
+                      "comment": f"AS2 scratch for {session_user}"
+                  })
+                  r = http.request('POST', f"https://{mgmt_dns}/api/protocols/cifs/shares",
+                                   headers={**auth, "Content-Type": "application/json"},
+                                   body=body, timeout=30.0)
+                  
+                  if r.status not in [200, 201]:
+                      logger.error(f"Failed to create SMB share: {r.status} - {r.data}")
+                      # Rollback: delete volume
+                      fsx.delete_volume(VolumeId=vol['VolumeId'])
+                      raise Exception(f"Share creation failed: {r.status}")
+                  
+                  # Get share UUID for ACL configuration
+                  share_data = json.loads(r.data.decode('utf-8'))
+                  
+                  # Get issuer credentials
+                  issuer = json.loads(sm.get_secret_value(SecretId=os.environ['ISSUER_SECRET'])['SecretString'])
+                  
+                  logger.info(f"Successfully provisioned: {share_name}")
+                  
+                  return {
+                      "statusCode": 200,
+                      "body": json.dumps({
+                          "UNC": f"\\\\{smb_dns}\\{share_name}",
+                          "User": f".\\{issuer['username']}",
+                          "Password": issuer['password'],
+                          "JunctionPath": jpath,
+                          "VolumeId": vol['VolumeId'],
+                          "ShareName": share_name
+                      })
+                  }
+                  
+              except ClientError as e:
+                  logger.error(f"AWS API error: {e}")
+                  return {
+                      "statusCode": 500,
+                      "body": json.dumps({"error": str(e)})
+                  }
+              except Exception as e:
+                  logger.error(f"Provisioning failed: {e}")
+                  return {
+                      "statusCode": 500,
+                      "body": json.dumps({"error": str(e)})
+                  }
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+    DependsOn:
+      - ProvisionLogGroup
+      - LambdaRole
+
+  DeprovisionFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-deprovision"
+      Description: Deprovision FSxN volume and SMB share
+      Runtime: python3.12
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 180
+      VpcConfig:
+        SecurityGroupIds: [ !Ref LambdaSecurityGroup ]
+        SubnetIds: !Ref SubnetIdsLambda
+      Handler: index.handler
+      Environment:
+        Variables:
+          SVM_ID: !Ref Svm
+          SVM_SECRET: !Ref SecretSvmAdmin
+      Code:
+        ZipFile: |
+          import json, os, boto3, urllib3, re, logging
+          from botocore.exceptions import ClientError
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          fsx = boto3.client('fsx')
+          http = urllib3.PoolManager()
+          
+          def _auth():
+              sm = boto3.client('secretsmanager')
+              sec = json.loads(sm.get_secret_value(SecretId=os.environ['SVM_SECRET'])['SecretString'])
+              return urllib3.make_headers(basic_auth=f"{sec['username']}:{sec['password']}")
+          
+          def _svm():
+              return fsx.describe_storage_virtual_machines(
+                  StorageVirtualMachineIds=[os.environ['SVM_ID']]
+              )['StorageVirtualMachines'][0]
+          
+          def handler(event, context):
+              logger.info(f"Deprovisioning request: {json.dumps(event)}")
+              
+              try:
+                  auth = _auth()
+                  svm = _svm()
+                  mgmt_dns = svm['Endpoints']['Management']['DnsName']
+                  
+                  # Extract event details
+                  body = event if isinstance(event, dict) else {}
+                  jpath = body.get('JunctionPath')
+                  volume_id = body.get('VolumeId')
+                  share_uuid = None
+                  
+                  # If no junction path provided, try to derive from UNC
+                  if not jpath:
+                      unc = body.get('UNC', '')
+                      m = re.match(r"^\\\\[^\\]+\\([^\\]+)", unc)
+                      share_name = m.group(1) if m else None
+                      
+                      if share_name:
+                          logger.info(f"Looking up share: {share_name}")
+                          r = http.request('GET', 
+                                           f"https://{mgmt_dns}/api/protocols/cifs/shares?name={share_name}",
+                                           headers=auth, timeout=30.0)
+                          data = json.loads(r.data.decode('utf-8'))
+                          
+                          if data.get('num_records', 0) > 0:
+                              jpath = data['records'][0]['path']
+                              share_uuid = data['records'][0]['uuid']
+                  
+                  # Delete share first (if we have UUID)
+                  if share_uuid:
+                      logger.info(f"Deleting share: {share_uuid}")
+                      try:
+                          r = http.request('DELETE',
+                                           f"https://{mgmt_dns}/api/protocols/cifs/shares/{share_uuid}",
+                                           headers=auth, timeout=30.0)
+                          if r.status not in [200, 202]:
+                              logger.warning(f"Failed to delete share: {r.status}")
+                      except Exception as e:
+                          logger.warning(f"Error deleting share: {e}")
+                  
+                  # Delete volume
+                  if volume_id:
+                      logger.info(f"Deleting volume by ID: {volume_id}")
+                      try:
+                          fsx.delete_volume(VolumeId=volume_id)
+                      except ClientError as e:
+                          if e.response['Error']['Code'] != 'VolumeNotFound':
+                              raise
+                  elif jpath:
+                      logger.info(f"Looking up volume by junction path: {jpath}")
+                      try:
+                          vols = fsx.describe_volumes(
+                              Filters=[{"Name": "junction-path", "Values": [jpath]}]
+                          )['Volumes']
+                          
+                          if vols:
+                              volume_id = vols[0]['VolumeId']
+                              logger.info(f"Deleting volume: {volume_id}")
+                              fsx.delete_volume(VolumeId=volume_id)
+                      except ClientError as e:
+                          logger.error(f"Error deleting volume: {e}")
+                          raise
+                  
+                  logger.info("Deprovisioning completed")
+                  return {"statusCode": 200, "body": "Deprovisioned successfully"}
+                  
+              except Exception as e:
+                  logger.error(f"Deprovisioning failed: {e}")
+                  return {
+                      "statusCode": 500,
+                      "body": json.dumps({"error": str(e)})
+                  }
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+    DependsOn:
+      - DeprovisionLogGroup
+      - LambdaRole
+
+  # ==================== Dead Letter Queue ====================
+  DeprovisionDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-deprovision-dlq"
+      MessageRetentionPeriod: 1209600  # 14 days
+      KmsMasterKeyId: !If [UseCustomKms, !Ref KmsKeyId, alias/aws/sqs]
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==================== EventBridge ====================
+  EbRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-session-end"
+      Description: Trigger deprovisioning on AppStream session termination
+      EventPattern:
+        source: [ "aws.appstream" ]
+        detail-type: [ "AppStream Session Notification" ]
+        detail:
+          state: [ "STOPPED", "EXPIRED" ]  # Only trigger on session end
+      Targets:
+        - Arn: !GetAtt DeprovisionFn.Arn
+          Id: deprovision
+          DeadLetterConfig:
+            Arn: !GetAtt DeprovisionDLQ.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAge: 3600
+
+  EbPerm:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DeprovisionFn
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EbRule.Arn
+
+  # ==================== CloudWatch Alarms ====================
+  ProvisionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-provision-errors"
+      AlarmDescription: Alert when provision function has errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProvisionFn
+      TreatMissingData: notBreaching
+
+  DeprovisionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-deprovision-errors"
+      AlarmDescription: Alert when deprovision function has errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DeprovisionFn
+      TreatMissingData: notBreaching
+
+  FsxStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-storage-capacity"
+      AlarmDescription: Alert when FSx storage is above 80%
+      MetricName: StorageCapacity
+      Namespace: AWS/FSx
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FileSystemId
+          Value: !Ref FsxOntap
+      TreatMissingData: notBreaching
+
+# ==================== Outputs ====================
+Outputs:
+  FileSystemId:
+    Description: FSx ONTAP File System ID
+    Value: !Ref FsxOntap
+    Export:
+      Name: !Sub "${AWS::StackName}-FileSystemId"
+  
+  StorageVirtualMachineId:
+    Description: Storage Virtual Machine ID
+    Value: !Ref Svm
+    Export:
+      Name: !Sub "${AWS::StackName}-SvmId"
+  
+  ProvisionFnName:
+    Description: Provision Lambda function name
+    Value: !Ref ProvisionFn
+    Export:
+      Name: !Sub "${AWS::StackName}-ProvisionFn"
+  
+  ProvisionFnArn:
+    Description: Provision Lambda function ARN
+    Value: !GetAtt ProvisionFn.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ProvisionFnArn"
+  
+  DeprovisionFnName:
+    Description: Deprovision Lambda function name
+    Value: !Ref DeprovisionFn
+    Export:
+      Name: !Sub "${AWS::StackName}-DeprovisionFn"
+  
+  DeprovisionFnArn:
+    Description: Deprovision Lambda function ARN
+    Value: !GetAtt DeprovisionFn.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DeprovisionFnArn"
+  
+  SvmSecurityGroupId:
+    Description: SVM Security Group ID
+    Value: !Ref SvmSecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-SvmSecurityGroup"
+  
+  DeadLetterQueueUrl:
+    Description: Dead Letter Queue URL for failed deprovision events
+    Value: !Ref DeprovisionDLQ
+    Export:
+      Name: !Sub "${AWS::StackName}-DLQ"
